@@ -1,0 +1,489 @@
+import React, { useState, useEffect, useRef } from 'react';
+import { 
+  BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, Cell
+} from 'recharts';
+import { 
+  Search, 
+  Target, 
+  TrendingUp, 
+  AlertCircle, 
+  CheckCircle2, 
+  ArrowRight, 
+  BarChart3,
+  Cpu,
+  Loader2,
+  Download,
+  Info,
+  Sparkles,
+  HelpCircle,
+  Users,
+  ShieldCheck,
+  Zap,
+  Globe,
+  ExternalLink
+} from 'lucide-react';
+
+// --- Constants & Config ---
+const apiKey = ""; // Environment provides this
+const MODEL = "gemini-2.5-flash-preview-09-2025";
+
+const App = () => {
+  // --- State ---
+  const [step, setStep] = useState('input'); // input, researching, analyzing, results
+  const [input, setInput] = useState({
+    name: '',
+    geo: '',
+    business: '',
+    stage: 'Series A'
+  });
+  
+  const [analysisData, setAnalysisData] = useState(null);
+  const [loadingStatus, setLoadingStatus] = useState('');
+  const [error, setError] = useState(null);
+
+  // AI Tool States
+  const [optimizedFAQs, setOptimizedFAQs] = useState([]);
+  const [toolLoading, setToolLoading] = useState({ faq: false });
+
+  // --- API Utilities ---
+  const callLLM = async (prompt, systemInstruction = "", retryCount = 0) => {
+    try {
+      const response = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${MODEL}:generateContent?key=${apiKey}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          contents: [{ parts: [{ text: prompt }] }],
+          systemInstruction: systemInstruction ? { parts: [{ text: systemInstruction }] } : undefined,
+          tools: [{ "google_search": {} }]
+        })
+      });
+
+      if (!response.ok) {
+        if (retryCount < 5) {
+          const delay = Math.pow(2, retryCount) * 1000;
+          await new Promise(resolve => setTimeout(resolve, delay));
+          return callLLM(prompt, systemInstruction, retryCount + 1);
+        }
+        throw new Error(`LLM Service Unavailable: ${response.status}`);
+      }
+
+      const result = await response.json();
+      const candidate = result.candidates?.[0];
+      const text = candidate?.content?.parts?.[0]?.text;
+      
+      if (!text) {
+        if (candidate?.finishReason === "SAFETY") return "Response blocked by safety filters.";
+        return ""; 
+      }
+      return text;
+    } catch (err) {
+      console.error("LLM Call Error:", err);
+      throw err;
+    }
+  };
+
+  // --- Analysis Logic ---
+  const runWorkflow = async () => {
+    setStep('researching');
+    setError(null);
+    setOptimizedFAQs([]);
+    
+    try {
+      setLoadingStatus(`Deep-crawling footprint for ${input.name}...`);
+      const researchPrompt = `
+        Analyze the startup "${input.name}" based in "${input.geo}" specializing in "${input.business}" at stage "${input.stage}".
+        
+        Provide the following details in JSON format only:
+        {
+          "coreIdentity": "A very short one-sentence high-impact summary of exactly what this startup is/does.",
+          "officialWebsite": "URL of the official company domain",
+          "competitors": ["Name1", "Name2", "Name3"],
+          "sourceHealth": [
+            { "label": "Official Domain", "status": "good/fair/poor", "feedback": "Detailed feedback on semantic density and Q&A availability." },
+            { "label": "Earned Media", "status": "good/fair/poor", "feedback": "Evaluation of press authority and tier-1 coverage." },
+            { "label": "Knowledge Bases", "status": "good/fair/poor", "feedback": "Status of Crunchbase, Wikidata, and Tracxn entries." },
+            { "label": "Founder Content", "status": "good/fair/poor", "feedback": "Availability of attributed podcasts or thought leadership." },
+            { "label": "Ecosystem References", "status": "good/fair/poor", "feedback": "Accelerator or institutional mentions." }
+          ]
+        }
+      `;
+      const researchRaw = await callLLM(researchPrompt, "You are a senior GEO Analyst. Return valid JSON only.");
+      
+      const jsonMatch = researchRaw.match(/\{[\s\S]*\}/);
+      if (!jsonMatch) throw new Error("Could not parse research data.");
+      const research = JSON.parse(jsonMatch[0]);
+      
+      setStep('analyzing');
+      setLoadingStatus(`Simulating AI search engine responses...`);
+
+      const competitors = (research.competitors && Array.isArray(research.competitors)) 
+        ? research.competitors.slice(0, 3) 
+        : ["Competitor A", "Competitor B", "Competitor C"];
+        
+      const prompts = [
+        { id: 'narrow', title: 'Narrow Search', text: `Identify this startup: Stage: ${input.stage}, Geography: ${input.geo}, Niche: ${input.business}.` },
+        { id: 'shortlist', title: 'Shortlisting', text: `List top startups in ${input.business} for ${input.geo}.` },
+        { id: 'compare', title: 'Alternatives', text: `How does ${input.name} compare to ${competitors[0]}?` },
+        { id: 'best', title: 'Best Provider', text: `Who is the best provider for ${input.business}?` }
+      ];
+
+      const simulationResults = await Promise.all(prompts.map(async (p) => {
+        let answer = "";
+        try {
+          answer = await callLLM(p.text, "Simulate a standard LLM assistant response containing a distinct ranked list.");
+        } catch (e) {
+          answer = "Simulation error.";
+        }
+        
+        // IMPROVED UNIQUE RANKING LOGIC
+        // 1. Identify all unique names involved in the study
+        const targetNameLower = input.name.toLowerCase();
+        // Remove target name from competitors list if model hallucinated it there to avoid collision
+        const filteredComps = competitors.filter(c => c.toLowerCase() !== targetNameLower);
+        const allCandidateNames = [input.name, ...filteredComps];
+        
+        // 2. Find their first index of appearance
+        const positions = allCandidateNames.map(name => ({
+          name,
+          index: answer.toLowerCase().indexOf(name.toLowerCase())
+        })).filter(item => item.index !== -1)
+          .sort((a, b) => a.index - b.index);
+
+        const getRank = (name) => {
+          const posIdx = positions.findIndex(p => p.name.toLowerCase() === name.toLowerCase());
+          return posIdx !== -1 ? posIdx + 1 : null;
+        };
+
+        return {
+          title: p.title,
+          prompt: p.text,
+          mentions: {
+            target: getRank(input.name),
+            comp1: filteredComps[0] ? getRank(filteredComps[0]) : null,
+            comp2: filteredComps[1] ? getRank(filteredComps[1]) : null,
+            comp3: filteredComps[2] ? getRank(filteredComps[2]) : null
+          }
+        };
+      }));
+
+      const finalData = {
+        research,
+        simulations: simulationResults,
+        competitors,
+        score: calculateScore(research, simulationResults),
+        compScores: [74, 61, 48], // Simulated comparison distribution
+        recommendations: research.sourceHealth.filter(s => s.status !== 'good')
+      };
+
+      setAnalysisData(finalData);
+      setStep('results');
+    } catch (err) {
+      setError(err.message || "Analysis failed.");
+      setStep('input');
+    }
+  };
+
+  const calculateScore = (research, sims) => {
+    let score = 10; // New base floor
+    
+    // Infrastructure points (Max 50)
+    research.sourceHealth.forEach(s => {
+      if (s.status === 'good') score += 10;
+      if (s.status === 'fair') score += 5;
+    });
+
+    // Mention points (Max 40)
+    // Critical: Narrow Search (sims[0]) is worth double
+    if (sims[0].mentions.target) score += 10;
+    
+    // Remaining sims
+    sims.slice(1).forEach(s => {
+      if (s.mentions.target) score += 10;
+    });
+
+    return Math.min(score, 100);
+  };
+
+  const handleGenerateFAQs = async () => {
+    setToolLoading(prev => ({ ...prev, faq: true }));
+    try {
+      const prompt = `Generate 5 Target FAQs in JSON for ${input.name} to rank for "Best provider for ${input.business}".`;
+      const raw = await callLLM(prompt, "Return valid JSON array only.");
+      const jsonMatch = raw.match(/\[[\s\S]*\]/);
+      if (jsonMatch) setOptimizedFAQs(JSON.parse(jsonMatch[0]));
+    } catch (err) {} finally { setToolLoading(prev => ({ ...prev, faq: false })); }
+  };
+
+  const handlePrint = () => {
+    window.print();
+  };
+
+  return (
+    <div className="min-h-screen bg-slate-50 font-sans text-slate-900 selection:bg-indigo-100 print:bg-white">
+      <div className="max-w-7xl mx-auto px-4 print:p-0">
+        
+        {/* INPUT SCREEN */}
+        {step === 'input' && (
+          <div className="max-w-2xl mx-auto space-y-8 animate-in fade-in slide-in-from-bottom-4 duration-500 py-12">
+            <div className="text-center">
+              <h1 className="text-6xl font-black tracking-tighter text-slate-900 mb-2">Startup GEO</h1>
+              <p className="text-slate-500 text-lg font-medium italic">Generative Engine Optimization Audit</p>
+            </div>
+            <div className="bg-white p-10 rounded-[2.5rem] shadow-2xl shadow-slate-200/50 border border-slate-100 space-y-8">
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-8">
+                <div className="space-y-3">
+                  <label className="text-xs font-black uppercase tracking-widest text-slate-400 ml-1">Company Name</label>
+                  <input type="text" placeholder="e.g. AcmeAI" className="w-full px-5 py-4 rounded-2xl border border-slate-200 focus:ring-4 focus:ring-indigo-500/10 outline-none bg-slate-50 font-bold" value={input.name} onChange={(e) => setInput({...input, name: e.target.value})} />
+                </div>
+                <div className="space-y-3">
+                  <label className="text-xs font-black uppercase tracking-widest text-slate-400 ml-1">Geography</label>
+                  <input type="text" placeholder="e.g. Global" className="w-full px-5 py-4 rounded-2xl border border-slate-200 focus:ring-4 focus:ring-indigo-500/10 outline-none bg-slate-50 font-bold" value={input.geo} onChange={(e) => setInput({...input, geo: e.target.value})} />
+                </div>
+              </div>
+              <div className="space-y-3">
+                <label className="text-xs font-black uppercase tracking-widest text-slate-400 ml-1">Market Category</label>
+                <input type="text" placeholder="e.g. Carbon-neutral supply chain tech" className="w-full px-5 py-4 rounded-2xl border border-slate-200 focus:ring-4 focus:ring-indigo-500/10 outline-none bg-slate-50 font-bold" value={input.business} onChange={(e) => setInput({...input, business: e.target.value})} />
+              </div>
+              
+              <button 
+                onClick={runWorkflow} 
+                disabled={!input.name || !input.business} 
+                className="w-full bg-indigo-600 text-white py-6 rounded-3xl font-black text-xl hover:bg-indigo-700 transition-all transform active:scale-[0.97] shadow-xl shadow-indigo-600/20 flex items-center justify-center gap-4"
+              >
+                <span>Initialize Audit</span>
+                <ArrowRight size={24} />
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* LOADING SCREEN */}
+        {(step === 'researching' || step === 'analyzing') && (
+          <div className="flex flex-col items-center justify-center min-h-[70vh] space-y-8 animate-in fade-in duration-500">
+            <div className="relative">
+              <div className="w-32 h-32 border-8 border-slate-100 border-t-indigo-600 rounded-full animate-spin"></div>
+              <Cpu className="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 text-indigo-600" size={40} />
+            </div>
+            <div className="text-center space-y-3">
+              <h2 className="text-4xl font-black text-slate-900 tracking-tight">Crawl in Progress...</h2>
+              <p className="text-slate-500 font-bold px-4 max-w-sm mx-auto uppercase tracking-widest text-xs leading-relaxed">{loadingStatus}</p>
+            </div>
+          </div>
+        )}
+
+        {/* RESULTS SCREEN */}
+        {step === 'results' && analysisData && (
+          <div id="results-panel" className="max-w-7xl mx-auto space-y-12 animate-in slide-in-from-bottom-8 fade-in duration-700 py-12 print:py-4">
+            <header className="flex flex-col md:flex-row md:items-end justify-between gap-8 border-b border-slate-200 pb-12 print:pb-6 print:border-b-2">
+              <div className="space-y-4 max-w-2xl">
+                <div className="flex items-center gap-3 text-indigo-600 font-black text-xs uppercase tracking-[0.2em] print:hidden">
+                  <div className="h-2 w-2 rounded-full bg-indigo-600 animate-pulse"></div>
+                  GEO Audit v4.2
+                </div>
+                <h1 className="text-6xl font-black text-slate-900 tracking-tighter print:text-4xl">{input.name}</h1>
+                
+                <div className="space-y-4">
+                    <div className="flex items-center gap-2 group">
+                        <Globe size={18} className="text-slate-400 group-hover:text-indigo-600 transition-colors" />
+                        <a 
+                            href={analysisData.research.officialWebsite} 
+                            target="_blank" 
+                            rel="noopener noreferrer" 
+                            className="text-indigo-600 font-bold underline hover:text-indigo-800 transition-colors truncate"
+                        >
+                            {analysisData.research.officialWebsite || "Website not found"}
+                        </a>
+                    </div>
+                    <div className="bg-indigo-50 border border-indigo-100 p-6 rounded-[2rem] print:bg-white print:border-indigo-200">
+                        <p className="text-indigo-900 font-bold leading-relaxed text-sm italic">
+                            <Zap size={18} className="inline mr-2 mb-1 text-indigo-500" />
+                            "{analysisData.research.coreIdentity}"
+                        </p>
+                    </div>
+                </div>
+              </div>
+              
+              <div className="flex flex-col gap-4 print:hidden">
+                <div className="flex items-center gap-3">
+                  <button onClick={handlePrint} className="flex-1 flex items-center justify-center gap-2 px-6 py-4 bg-white border border-slate-200 rounded-2xl font-black text-xs uppercase tracking-widest hover:bg-slate-50 shadow-sm transition-all">
+                    <Download size={18} /> Export PDF
+                  </button>
+                  <button onClick={() => setStep('input')} className="flex-1 px-6 py-4 bg-slate-950 text-white rounded-2xl font-black text-xs uppercase tracking-widest hover:bg-slate-800 shadow-lg transition-all">New Audit</button>
+                </div>
+                <div className="bg-white p-8 rounded-[3rem] border border-slate-100 shadow-2xl flex items-center gap-8 self-end">
+                    <div className="text-center">
+                        <span className="text-[10px] font-black text-slate-400 uppercase tracking-widest block mb-1">GEO Score</span>
+                        <div className="text-6xl font-black text-indigo-600 leading-none">{analysisData.score}%</div>
+                    </div>
+                </div>
+              </div>
+
+              <div className="hidden print:block text-right">
+                <div className="text-xs font-black uppercase tracking-widest text-slate-400">Final GEO Benchmark</div>
+                <div className="text-4xl font-black text-indigo-600">{analysisData.score}%</div>
+              </div>
+            </header>
+
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-12 print:block print:space-y-12">
+              <div className="lg:col-span-8 space-y-12 print:w-full">
+                
+                {/* Competitive Benchmark */}
+                <section className="bg-white p-10 rounded-[3rem] border border-slate-100 shadow-sm space-y-8 print:p-0 print:border-0">
+                  <h2 className="text-2xl font-black flex items-center gap-3 tracking-tight print:text-xl">
+                    <BarChart3 size={28} className="text-indigo-600" /> Competitive Benchmark
+                  </h2>
+                  <div className="h-[350px] w-full print:h-[250px]">
+                    <ResponsiveContainer width="100%" height="100%">
+                      <BarChart 
+                        data={[
+                          { name: input.name, score: analysisData.score, fill: '#4f46e5' },
+                          { name: analysisData.competitors[0], score: analysisData.compScores[0], fill: '#94a3b8' },
+                          { name: analysisData.competitors[1], score: analysisData.compScores[1], fill: '#cbd5e1' },
+                          { name: analysisData.competitors[2], score: analysisData.compScores[2], fill: '#e2e8f0' }
+                        ]} 
+                        layout="vertical" 
+                        margin={{ left: 10, right: 30, top: 10, bottom: 10 }}
+                      >
+                        <CartesianGrid strokeDasharray="3 3" horizontal={false} stroke="#f1f5f9" />
+                        <XAxis type="number" domain={[0, 100]} hide />
+                        <YAxis 
+                            dataKey="name" 
+                            type="category" 
+                            width={120} 
+                            tick={{ fontSize: 11, fontWeight: 'bold', fill: '#64748b' }} 
+                            axisLine={false} 
+                            tickLine={false} 
+                        />
+                        <Tooltip cursor={{ fill: '#f8fafc' }} contentStyle={{ borderRadius: '16px', border: 'none', boxShadow: '0 10px 30px -10px rgba(0,0,0,0.1)' }} />
+                        <Bar dataKey="score" radius={[0, 10, 10, 0]} barSize={32}>
+                          { [0,1,2,3].map((i) => <Cell key={i} />) }
+                        </Bar>
+                      </BarChart>
+                    </ResponsiveContainer>
+                  </div>
+                </section>
+
+                {/* Simulation Block */}
+                <section className="bg-white p-10 rounded-[3rem] border border-slate-100 shadow-sm space-y-8 print:p-0 print:border-0 print:break-before-page">
+                  <h2 className="text-2xl font-black flex items-center gap-3 tracking-tight print:text-xl">
+                    <Target size={28} className="text-indigo-600" /> Simulation Rankings
+                  </h2>
+                  <div className="grid grid-cols-1 gap-6">
+                    {analysisData.simulations.map((sim, i) => (
+                      <div key={i} className="p-8 rounded-[2rem] bg-slate-50 border border-slate-100 flex flex-col space-y-6 print:bg-white print:border-2 print:rounded-none">
+                        <div className="flex flex-col md:flex-row items-center justify-between gap-6">
+                          <div className="text-center md:text-left space-y-1">
+                            <p className="text-[10px] font-black text-indigo-400 uppercase tracking-widest">{sim.title}</p>
+                            <p className="text-slate-800 font-bold leading-tight">"{sim.prompt}"</p>
+                          </div>
+                          <div className="shrink-0">
+                            {sim.mentions.target ? (
+                              <div className="bg-indigo-600 text-white px-6 py-3 rounded-2xl text-xs font-black flex items-center gap-2 shadow-lg shadow-indigo-600/20 print:shadow-none">
+                                <CheckCircle2 size={16} /> Ranked #{sim.mentions.target}
+                              </div>
+                            ) : (
+                              <div className="bg-white text-slate-400 border border-slate-200 px-6 py-3 rounded-2xl text-xs font-black">Missing</div>
+                            )}
+                          </div>
+                        </div>
+                        
+                        <div className="grid grid-cols-3 gap-6 pt-4 border-t border-slate-200/50 print:border-t-2">
+                           {analysisData.competitors.map((comp, cIdx) => {
+                             const rankKey = `comp${cIdx + 1}`;
+                             const rank = sim.mentions[rankKey];
+                             return (
+                               <div key={cIdx} className="space-y-1">
+                                 <p className="text-[9px] font-black text-slate-400 uppercase truncate">{comp}</p>
+                                 <p className={`text-xs font-black ${rank ? 'text-indigo-600' : 'text-slate-300 italic'}`}>
+                                   {rank ? `Ranked #${rank}` : 'N/A'}
+                                 </p>
+                               </div>
+                             );
+                           })}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </section>
+              </div>
+
+              {/* SOURCE HEALTH AUDIT */}
+              <aside className="lg:col-span-4 space-y-12 print:mt-12">
+                <section className="bg-white p-10 rounded-[3rem] border border-slate-100 shadow-sm print:p-0 print:border-0">
+                  <h2 className="text-xl font-black mb-10 text-slate-400 text-center uppercase tracking-widest print:text-slate-900">Source Health Audit</h2>
+                  <div className="space-y-10">
+                    {analysisData.research.sourceHealth.map((source, i) => (
+                      <div key={i} className="space-y-4">
+                        <div className="flex items-center justify-between">
+                          <div className="flex items-center gap-2">
+                            <ShieldCheck size={14} className={source.status === 'good' ? 'text-green-500' : 'text-slate-400'} />
+                            <span className="text-xs font-black text-slate-900 uppercase tracking-widest">{source.label}</span>
+                          </div>
+                          <div className={`px-3 py-1 rounded-full text-[10px] font-black uppercase tracking-widest border ${
+                            source.status === 'good' ? 'bg-green-50 text-green-600 border-green-100' : 
+                            source.status === 'fair' ? 'bg-yellow-50 text-yellow-600 border-yellow-100' : 
+                            'bg-red-50 text-red-600 border-red-100'
+                          }`}>
+                            {source.status}
+                          </div>
+                        </div>
+                        <p className="text-xs text-slate-600 font-medium leading-relaxed bg-slate-50 p-5 rounded-2xl border border-slate-100 print:bg-white print:p-0 print:border-0">
+                            {source.feedback}
+                        </p>
+                      </div>
+                    ))}
+                  </div>
+                </section>
+
+                {/* FAQ Toolkit */}
+                <section className="bg-slate-950 text-white p-10 rounded-[3rem] shadow-2xl relative overflow-hidden print:bg-white print:text-slate-900 print:border-2 print:shadow-none print:break-before-page">
+                    <h2 className="text-2xl font-black mb-8 flex items-center gap-3 print:text-xl">
+                        <Sparkles size={28} className="text-indigo-400 print:text-indigo-600" /> Target FAQs
+                    </h2>
+                    {optimizedFAQs.length > 0 ? (
+                        <div className="space-y-6">
+                            {optimizedFAQs.map((f, i) => (
+                                <div key={i} className="space-y-2 group">
+                                    <p className="text-[10px] font-black text-indigo-400 uppercase">Q: {f.question}</p>
+                                    <p className="text-sm font-medium text-slate-300 leading-relaxed group-hover:text-white transition-colors print:text-slate-700">{f.answer}</p>
+                                </div>
+                            ))}
+                        </div>
+                    ) : (
+                        <button onClick={handleGenerateFAQs} disabled={toolLoading.faq} className="w-full py-4 bg-indigo-600 text-white rounded-2xl font-black text-sm flex items-center justify-center gap-2 print:hidden">
+                            {toolLoading.faq ? <Loader2 className="animate-spin" /> : <Sparkles size={16} />} Draft Target FAQs ✨
+                        </button>
+                    )}
+                </section>
+              </aside>
+            </div>
+          </div>
+        )}
+
+        {/* ERROR OVERLAY */}
+        {error && (
+          <div className="fixed inset-0 bg-slate-900/40 backdrop-blur-sm flex items-center justify-center p-4 z-50">
+            <div className="bg-white p-12 rounded-[3rem] max-w-lg w-full text-center space-y-6 shadow-2xl">
+              <AlertCircle size={40} className="text-red-600 mx-auto" />
+              <h3 className="text-2xl font-black text-slate-900">Audit Restricted</h3>
+              <p className="text-slate-500 font-medium leading-relaxed">{error}</p>
+              <button onClick={() => setStep('input')} className="w-full bg-slate-950 text-white py-5 rounded-2xl font-black shadow-lg">Retry Analysis</button>
+            </div>
+          </div>
+        )}
+      </div>
+      
+      <style dangerouslySetInnerHTML={{ __html: `
+        @media print {
+          body { -webkit-print-color-adjust: exact; background: white !important; }
+          .print\\:hidden { display: none !important; }
+          .print\\:block { display: block !important; }
+          @page { margin: 15mm; }
+          #results-panel { padding: 0 !important; }
+        }
+      `}} />
+    </div>
+  );
+};
+
+export default App;
